@@ -1,0 +1,999 @@
+#!/bin/bash
+# csync - Directory Comparison and Sync Tool using rsync
+# Journals future/current operations, logs past operations
+
+set -e
+
+VERSION="1.1.0"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_DIR="${CSYNC_LOG_DIR:-$HOME/.csync/logs}"
+JOURNAL_DIR="${CSYNC_JOURNAL_DIR:-$HOME/.csync/journal}"
+CONFIG_DIR="${CSYNC_CONFIG_DIR:-$HOME/.csync}"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m' # No Color
+
+# Ensure directories exist
+mkdir -p "$LOG_DIR" "$JOURNAL_DIR" "$CONFIG_DIR"
+
+# Current session files
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+LOG_FILE="$LOG_DIR/csync_${TIMESTAMP}.log"
+JOURNAL_FILE="$JOURNAL_DIR/journal_current.json"
+
+#######################################
+# Logging functions
+#######################################
+log() {
+    local level="$1"
+    local message="$2"
+    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+    echo "[$timestamp] [$level] $message" >> "$LOG_FILE"
+    
+    case "$level" in
+        INFO)  echo -e "${BLUE}[INFO]${NC} $message" ;;
+        WARN)  echo -e "${YELLOW}[WARN]${NC} $message" ;;
+        ERROR) echo -e "${RED}[ERROR]${NC} $message" ;;
+        SUCCESS) echo -e "${GREEN}[SUCCESS]${NC} $message" ;;
+        *)     echo "[$level] $message" ;;
+    esac
+}
+
+#######################################
+# Journal functions (future/current state)
+#######################################
+journal_init() {
+    cat > "$JOURNAL_FILE" << EOF
+{
+    "session_id": "$TIMESTAMP",
+    "started_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+    "status": "in_progress",
+    "directories": [],
+    "planned_operations": [],
+    "completed_operations": []
+}
+EOF
+}
+
+journal_add_directory() {
+    local dir="$1"
+    local last_modified="$2"
+    local file_count="$3"
+    local total_size="$4"
+    
+    local tmp=$(mktemp)
+    jq --arg dir "$dir" \
+       --arg mod "$last_modified" \
+       --arg count "$file_count" \
+       --arg size "$total_size" \
+       '.directories += [{"path": $dir, "last_modified": $mod, "file_count": ($count|tonumber), "total_size": $size}]' \
+       "$JOURNAL_FILE" > "$tmp" && mv "$tmp" "$JOURNAL_FILE"
+}
+
+journal_plan_operation() {
+    local op_type="$1"
+    local source="$2"
+    local target="$3"
+    
+    local tmp=$(mktemp)
+    jq --arg type "$op_type" \
+       --arg src "$source" \
+       --arg tgt "$target" \
+       --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+       '.planned_operations += [{"type": $type, "source": $src, "target": $tgt, "planned_at": $time}]' \
+       "$JOURNAL_FILE" > "$tmp" && mv "$tmp" "$JOURNAL_FILE"
+}
+
+journal_complete_operation() {
+    local op_type="$1"
+    local source="$2"
+    local target="$3"
+    local status="$4"
+    local details="$5"
+    
+    local tmp=$(mktemp)
+    jq --arg type "$op_type" \
+       --arg src "$source" \
+       --arg tgt "$target" \
+       --arg stat "$status" \
+       --arg det "$details" \
+       --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+       '.completed_operations += [{"type": $type, "source": $src, "target": $tgt, "status": $stat, "details": $det, "completed_at": $time}]' \
+       "$JOURNAL_FILE" > "$tmp" && mv "$tmp" "$JOURNAL_FILE"
+}
+
+journal_finalize() {
+    local status="$1"
+    local tmp=$(mktemp)
+    jq --arg stat "$status" \
+       --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+       '.status = $stat | .completed_at = $time' \
+       "$JOURNAL_FILE" > "$tmp" && mv "$tmp" "$JOURNAL_FILE"
+    
+    # Archive journal to logs
+    cp "$JOURNAL_FILE" "$LOG_DIR/journal_${TIMESTAMP}.json"
+}
+
+#######################################
+# Directory analysis functions
+#######################################
+get_last_modified() {
+    local dir="$1"
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        # macOS
+        find "$dir" -type f -exec stat -f "%m %N" {} \; 2>/dev/null | sort -rn | head -1 | cut -d' ' -f1
+    else
+        # Linux
+        find "$dir" -type f -exec stat -c "%Y %n" {} \; 2>/dev/null | sort -rn | head -1 | cut -d' ' -f1
+    fi
+}
+
+get_file_count() {
+    local dir="$1"
+    find "$dir" -type f 2>/dev/null | wc -l | tr -d ' '
+}
+
+get_total_size() {
+    local dir="$1"
+    du -sh "$dir" 2>/dev/null | cut -f1
+}
+
+format_timestamp() {
+    local ts="$1"
+    if [[ -n "$ts" ]]; then
+        if [[ "$OSTYPE" == "darwin"* ]]; then
+            date -r "$ts" '+%Y-%m-%d %H:%M:%S'
+        else
+            date -d "@$ts" '+%Y-%m-%d %H:%M:%S'
+        fi
+    else
+        echo "N/A (empty directory)"
+    fi
+}
+
+#######################################
+# Conflict detection functions
+#######################################
+detect_conflicts() {
+    local dir1="$1"
+    local dir2="$2"
+    local conflicts=()
+    
+    # Find files that exist in both directories
+    local common_files=$(comm -12 \
+        <(cd "$dir1" && find . -type f | sort) \
+        <(cd "$dir2" && find . -type f | sort) 2>/dev/null)
+    
+    while IFS= read -r file; do
+        [[ -z "$file" ]] && continue
+        
+        local file1="$dir1/$file"
+        local file2="$dir2/$file"
+        
+        # Get modification times
+        local mod1 mod2
+        if [[ "$OSTYPE" == "darwin"* ]]; then
+            mod1=$(stat -f "%m" "$file1" 2>/dev/null || echo "0")
+            mod2=$(stat -f "%m" "$file2" 2>/dev/null || echo "0")
+        else
+            mod1=$(stat -c "%Y" "$file1" 2>/dev/null || echo "0")
+            mod2=$(stat -c "%Y" "$file2" 2>/dev/null || echo "0")
+        fi
+        
+        # Check if files differ
+        if ! diff -q "$file1" "$file2" &>/dev/null; then
+            # Both modified at different times = potential conflict
+            local time_diff=$((mod1 > mod2 ? mod1 - mod2 : mod2 - mod1))
+            # If both were modified within 24 hours of each other, flag as conflict
+            if [[ $time_diff -lt 86400 ]] && [[ $mod1 -ne $mod2 ]]; then
+                conflicts+=("$file|$mod1|$mod2")
+            fi
+        fi
+    done <<< "$common_files"
+    
+    printf '%s\n' "${conflicts[@]}"
+}
+
+show_conflicts() {
+    local dir1="$1"
+    local dir2="$2"
+    local conflicts=()
+    
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && conflicts+=("$line")
+    done < <(detect_conflicts "$dir1" "$dir2")
+    
+    if [[ ${#conflicts[@]} -eq 0 ]]; then
+        return 0
+    fi
+    
+    echo -e "\n${RED}═══════════════════════════════════════════════════════════════${NC}"
+    echo -e "${RED}                    CONFLICTS DETECTED${NC}"
+    echo -e "${RED}═══════════════════════════════════════════════════════════════${NC}\n"
+    
+    echo -e "${YELLOW}The following files were modified in both directories:${NC}\n"
+    
+    local i=1
+    for conflict in "${conflicts[@]}"; do
+        local file=$(echo "$conflict" | cut -d'|' -f1)
+        local mod1=$(echo "$conflict" | cut -d'|' -f2)
+        local mod2=$(echo "$conflict" | cut -d'|' -f3)
+        
+        echo -e "${CYAN}$i. $file${NC}"
+        echo -e "   ${BLUE}$dir1:${NC} $(format_timestamp $mod1)"
+        echo -e "   ${BLUE}$dir2:${NC} $(format_timestamp $mod2)"
+        echo ""
+        ((i++))
+    done
+    
+    return 1
+}
+
+handle_conflict() {
+    local file="$1"
+    local dir1="$2"
+    local dir2="$3"
+    
+    local file1="$dir1/$file"
+    local file2="$dir2/$file"
+    
+    echo -e "\n${YELLOW}Conflict: $file${NC}"
+    echo -e "${CYAN}Options:${NC}"
+    echo -e "  ${GREEN}1)${NC} Keep version from $dir1"
+    echo -e "  ${GREEN}2)${NC} Keep version from $dir2"
+    echo -e "  ${GREEN}3)${NC} View diff"
+    echo -e "  ${GREEN}4)${NC} Manual merge (opens both in editor)"
+    echo -e "  ${GREEN}5)${NC} Keep both (rename conflicting file)"
+    echo -e "  ${GREEN}s)${NC} Skip this file"
+    
+    while true; do
+        read -p "Select option: " choice
+        case "$choice" in
+            1)
+                cp "$file1" "$file2"
+                log "INFO" "Conflict resolved: kept $file1"
+                return 0
+                ;;
+            2)
+                cp "$file2" "$file1"
+                log "INFO" "Conflict resolved: kept $file2"
+                return 0
+                ;;
+            3)
+                echo -e "\n${CYAN}--- $file1${NC}"
+                echo -e "${CYAN}+++ $file2${NC}"
+                diff "$file1" "$file2" || true
+                echo ""
+                ;;
+            4)
+                local editor="${EDITOR:-vim}"
+                echo -e "${YELLOW}Opening files for manual merge...${NC}"
+                echo -e "Edit the files, save, and close when done."
+                if command -v code &>/dev/null; then
+                    code --diff "$file1" "$file2" --wait
+                elif command -v vim &>/dev/null; then
+                    vim -d "$file1" "$file2"
+                else
+                    $editor "$file1" "$file2"
+                fi
+                log "INFO" "Conflict manually merged: $file"
+                return 0
+                ;;
+            5)
+                local timestamp=$(date +%Y%m%d_%H%M%S)
+                local backup_name="${file}.conflict_${timestamp}"
+                cp "$file2" "$dir1/$backup_name"
+                cp "$file1" "$dir2/$backup_name"
+                log "INFO" "Conflict: kept both versions with backup suffix"
+                echo -e "${GREEN}Both versions kept. Backup: $backup_name${NC}"
+                return 0
+                ;;
+            s|S)
+                log "INFO" "Conflict skipped: $file"
+                return 1
+                ;;
+            *)
+                echo -e "${RED}Invalid option${NC}"
+                ;;
+        esac
+    done
+}
+
+resolve_all_conflicts() {
+    local dir1="$1"
+    local dir2="$2"
+    local conflicts=()
+    
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && conflicts+=("$line")
+    done < <(detect_conflicts "$dir1" "$dir2")
+    
+    if [[ ${#conflicts[@]} -eq 0 ]]; then
+        log "INFO" "No conflicts detected"
+        return 0
+    fi
+    
+    show_conflicts "$dir1" "$dir2"
+    
+    echo -e "${YELLOW}How would you like to handle these conflicts?${NC}"
+    echo -e "  ${GREEN}1)${NC} Resolve each conflict individually"
+    echo -e "  ${GREEN}2)${NC} Keep all from $dir1 (overwrite $dir2)"
+    echo -e "  ${GREEN}3)${NC} Keep all from $dir2 (overwrite $dir1)"
+    echo -e "  ${GREEN}4)${NC} Keep both versions (backup conflicts)"
+    echo -e "  ${GREEN}5)${NC} Abort sync"
+    
+    read -p "Select option: " choice
+    
+    case "$choice" in
+        1)
+            for conflict in "${conflicts[@]}"; do
+                local file=$(echo "$conflict" | cut -d'|' -f1)
+                handle_conflict "$file" "$dir1" "$dir2"
+            done
+            ;;
+        2)
+            log "INFO" "Keeping all versions from $dir1"
+            return 0
+            ;;
+        3)
+            log "INFO" "Keeping all versions from $dir2"
+            # Swap will happen in sync
+            return 2
+            ;;
+        4)
+            local timestamp=$(date +%Y%m%d_%H%M%S)
+            for conflict in "${conflicts[@]}"; do
+                local file=$(echo "$conflict" | cut -d'|' -f1)
+                local backup_name="${file}.conflict_${timestamp}"
+                cp "$dir2/$file" "$dir1/$backup_name" 2>/dev/null || true
+                cp "$dir1/$file" "$dir2/$backup_name" 2>/dev/null || true
+            done
+            log "INFO" "All conflicting files backed up with timestamp"
+            ;;
+        5)
+            log "INFO" "Sync aborted by user due to conflicts"
+            return 1
+            ;;
+        *)
+            echo -e "${RED}Invalid option, aborting${NC}"
+            return 1
+            ;;
+    esac
+    
+    return 0
+}
+
+#######################################
+# Comparison functions
+#######################################
+compare_directories() {
+    local dir1="$1"
+    local dir2="$2"
+    
+    log "INFO" "Comparing: $dir1 <-> $dir2"
+    
+    # Use rsync dry-run to show differences
+    echo -e "\n${CYAN}Files that would be transferred from $dir1 to $dir2:${NC}"
+    rsync -avnc --delete "$dir1/" "$dir2/" 2>/dev/null | grep -v "^$" | head -20 || true
+    
+    echo -e "\n${CYAN}Files that would be transferred from $dir2 to $dir1:${NC}"
+    rsync -avnc --delete "$dir2/" "$dir1/" 2>/dev/null | grep -v "^$" | head -20 || true
+}
+
+#######################################
+# Sync functions
+#######################################
+sync_directories() {
+    local source="$1"
+    local target="$2"
+    local dry_run="${3:-false}"
+    local check_conflicts="${4:-true}"
+    
+    # Check for conflicts first
+    if [[ "$check_conflicts" == "true" ]] && [[ "$dry_run" != "true" ]]; then
+        if ! resolve_all_conflicts "$source" "$target"; then
+            log "WARN" "Sync cancelled due to conflicts"
+            return 1
+        fi
+    fi
+    
+    local rsync_opts="-avh --progress"
+    
+    if [[ "$dry_run" == "true" ]]; then
+        rsync_opts="$rsync_opts -n"
+        log "INFO" "[DRY-RUN] Would sync: $source -> $target"
+    else
+        log "INFO" "Syncing: $source -> $target"
+        journal_plan_operation "sync" "$source" "$target"
+    fi
+    
+    local output
+    if output=$(rsync $rsync_opts "$source/" "$target/" 2>&1); then
+        if [[ "$dry_run" != "true" ]]; then
+            journal_complete_operation "sync" "$source" "$target" "success" "Sync completed"
+            log "SUCCESS" "Sync completed: $source -> $target"
+        fi
+        echo "$output"
+        return 0
+    else
+        if [[ "$dry_run" != "true" ]]; then
+            journal_complete_operation "sync" "$source" "$target" "failed" "$output"
+            log "ERROR" "Sync failed: $source -> $target"
+        fi
+        echo "$output"
+        return 1
+    fi
+}
+
+#######################################
+# Deletion functions
+#######################################
+delete_directory() {
+    local dir="$1"
+    local force="${2:-false}"
+    
+    if [[ ! -d "$dir" ]]; then
+        log "ERROR" "Directory does not exist: $dir"
+        return 1
+    fi
+    
+    log "WARN" "Preparing to delete: $dir"
+    journal_plan_operation "delete" "$dir" "N/A"
+    
+    local file_count=$(get_file_count "$dir")
+    local total_size=$(get_total_size "$dir")
+    
+    echo -e "${YELLOW}Directory to delete:${NC} $dir"
+    echo -e "${YELLOW}Contains:${NC} $file_count files"
+    echo -e "${YELLOW}Total size:${NC} $total_size"
+    
+    if [[ "$force" != "true" ]]; then
+        echo -e "\n${RED}WARNING: This action cannot be undone!${NC}"
+        read -p "Are you sure you want to delete this directory? (yes/no): " confirm
+        if [[ "$confirm" != "yes" ]]; then
+            log "INFO" "Deletion cancelled by user"
+            journal_complete_operation "delete" "$dir" "N/A" "cancelled" "User cancelled"
+            return 1
+        fi
+    fi
+    
+    if rm -rf "$dir"; then
+        log "SUCCESS" "Deleted: $dir"
+        journal_complete_operation "delete" "$dir" "N/A" "success" "Directory deleted"
+        return 0
+    else
+        log "ERROR" "Failed to delete: $dir"
+        journal_complete_operation "delete" "$dir" "N/A" "failed" "rm -rf failed"
+        return 1
+    fi
+}
+
+#######################################
+# Main workflow
+#######################################
+analyze_directories() {
+    local dirs=("$@")
+    local newest_dir=""
+    local newest_time=0
+    
+    echo -e "\n${CYAN}═══════════════════════════════════════════════════════════════${NC}"
+    echo -e "${CYAN}                    DIRECTORY ANALYSIS${NC}"
+    echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}\n"
+    
+    for dir in "${dirs[@]}"; do
+        if [[ ! -d "$dir" ]]; then
+            log "WARN" "Directory does not exist: $dir"
+            continue
+        fi
+        
+        local abs_dir=$(cd "$dir" && pwd)
+        local last_mod=$(get_last_modified "$abs_dir")
+        local file_count=$(get_file_count "$abs_dir")
+        local total_size=$(get_total_size "$abs_dir")
+        local formatted_time=$(format_timestamp "$last_mod")
+        
+        journal_add_directory "$abs_dir" "$formatted_time" "$file_count" "$total_size"
+        
+        echo -e "${GREEN}Directory:${NC} $abs_dir"
+        echo -e "  ${BLUE}Last Modified:${NC} $formatted_time"
+        echo -e "  ${BLUE}File Count:${NC}    $file_count"
+        echo -e "  ${BLUE}Total Size:${NC}    $total_size"
+        echo ""
+        
+        if [[ -n "$last_mod" ]] && [[ "$last_mod" -gt "$newest_time" ]]; then
+            newest_time="$last_mod"
+            newest_dir="$abs_dir"
+        fi
+    done
+    
+    if [[ -n "$newest_dir" ]]; then
+        echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
+        echo -e "${GREEN}NEWEST DIRECTORY:${NC} $newest_dir"
+        echo -e "${GREEN}Last modified:${NC} $(format_timestamp $newest_time)"
+        echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}\n"
+    fi
+    
+    echo "$newest_dir"
+}
+
+run_sync_all() {
+    local source_dir="$1"
+    shift
+    local target_dirs=("$@")
+    local dry_run="${DRY_RUN:-false}"
+    
+    echo -e "\n${CYAN}═══════════════════════════════════════════════════════════════${NC}"
+    echo -e "${CYAN}                    SYNC OPERATIONS${NC}"
+    echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}\n"
+    
+    log "INFO" "Source directory: $source_dir"
+    
+    for target in "${target_dirs[@]}"; do
+        if [[ "$target" != "$source_dir" ]]; then
+            echo -e "\n${YELLOW}───────────────────────────────────────────────────────────────${NC}"
+            sync_directories "$source_dir" "$target" "$dry_run"
+        fi
+    done
+}
+
+#######################################
+# Interactive menu
+#######################################
+show_menu() {
+    echo -e "\n${CYAN}═══════════════════════════════════════════════════════════════${NC}"
+    echo -e "${CYAN}                    CSYNC - OPTIONS${NC}"
+    echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}"
+    echo -e "  ${GREEN}1)${NC} Analyze directories (show status)"
+    echo -e "  ${GREEN}2)${NC} Compare directories (show differences)"
+    echo -e "  ${GREEN}3)${NC} Sync all (newest -> all others)"
+    echo -e "  ${GREEN}4)${NC} Sync with dry-run (preview changes)"
+    echo -e "  ${GREEN}5)${NC} Delete a directory (after sync)"
+    echo -e "  ${GREEN}6)${NC} View logs"
+    echo -e "  ${GREEN}7)${NC} View current journal"
+    echo -e "  ${GREEN}q)${NC} Quit"
+    echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}"
+}
+
+interactive_mode() {
+    local dirs=("$@")
+    local newest_dir=""
+    
+    journal_init
+    log "INFO" "Starting csync interactive session"
+    log "INFO" "Directories: ${dirs[*]}"
+    
+    while true; do
+        show_menu
+        read -p "Select option: " choice
+        
+        case "$choice" in
+            1)
+                newest_dir=$(analyze_directories "${dirs[@]}" | tail -1)
+                ;;
+            2)
+                if [[ ${#dirs[@]} -lt 2 ]]; then
+                    log "ERROR" "Need at least 2 directories to compare"
+                    continue
+                fi
+                for ((i=0; i<${#dirs[@]}-1; i++)); do
+                    for ((j=i+1; j<${#dirs[@]}; j++)); do
+                        compare_directories "${dirs[$i]}" "${dirs[$j]}"
+                    done
+                done
+                ;;
+            3)
+                if [[ -z "$newest_dir" ]]; then
+                    newest_dir=$(analyze_directories "${dirs[@]}" | tail -1)
+                fi
+                if [[ -n "$newest_dir" ]]; then
+                    echo -e "\n${YELLOW}This will sync from: $newest_dir${NC}"
+                    read -p "Proceed with sync? (yes/no): " confirm
+                    if [[ "$confirm" == "yes" ]]; then
+                        DRY_RUN=false run_sync_all "$newest_dir" "${dirs[@]}"
+                    fi
+                else
+                    log "ERROR" "Could not determine newest directory"
+                fi
+                ;;
+            4)
+                if [[ -z "$newest_dir" ]]; then
+                    newest_dir=$(analyze_directories "${dirs[@]}" | tail -1)
+                fi
+                if [[ -n "$newest_dir" ]]; then
+                    DRY_RUN=true run_sync_all "$newest_dir" "${dirs[@]}"
+                else
+                    log "ERROR" "Could not determine newest directory"
+                fi
+                ;;
+            5)
+                echo -e "\n${YELLOW}Select directory to delete:${NC}"
+                select dir in "${dirs[@]}" "Cancel"; do
+                    if [[ "$dir" == "Cancel" ]]; then
+                        break
+                    elif [[ -n "$dir" ]]; then
+                        echo -e "\n${RED}Before deleting, sync will be performed to preserve data.${NC}"
+                        read -p "Sync first and then delete $dir? (yes/no): " confirm
+                        if [[ "$confirm" == "yes" ]]; then
+                            # Find another directory to be the source
+                            local sync_source=""
+                            for d in "${dirs[@]}"; do
+                                if [[ "$d" != "$dir" ]]; then
+                                    sync_source="$d"
+                                    break
+                                fi
+                            done
+                            
+                            if [[ -n "$sync_source" ]]; then
+                                # Sync from the to-be-deleted dir to another first
+                                log "INFO" "Syncing data from $dir to $sync_source before deletion"
+                                sync_directories "$dir" "$sync_source" false
+                                
+                                # Now delete
+                                delete_directory "$dir"
+                                
+                                # Remove from dirs array
+                                local new_dirs=()
+                                for d in "${dirs[@]}"; do
+                                    [[ "$d" != "$dir" ]] && new_dirs+=("$d")
+                                done
+                                dirs=("${new_dirs[@]}")
+                            fi
+                        fi
+                        break
+                    fi
+                done
+                ;;
+            6)
+                echo -e "\n${CYAN}Recent log files:${NC}"
+                ls -lt "$LOG_DIR"/*.log 2>/dev/null | head -10
+                echo ""
+                read -p "View latest log? (yes/no): " confirm
+                if [[ "$confirm" == "yes" ]]; then
+                    less "$LOG_FILE" 2>/dev/null || cat "$LOG_FILE"
+                fi
+                ;;
+            7)
+                echo -e "\n${CYAN}Current Journal:${NC}"
+                if command -v jq &> /dev/null; then
+                    jq '.' "$JOURNAL_FILE"
+                else
+                    cat "$JOURNAL_FILE"
+                fi
+                ;;
+            q|Q)
+                journal_finalize "completed"
+                log "INFO" "Session ended"
+                echo -e "\n${GREEN}Session logged to: $LOG_FILE${NC}"
+                echo -e "${GREEN}Journal archived to: $LOG_DIR/journal_${TIMESTAMP}.json${NC}"
+                exit 0
+                ;;
+            *)
+                echo -e "${RED}Invalid option${NC}"
+                ;;
+        esac
+    done
+}
+
+#######################################
+# CLI argument parsing
+#######################################
+usage() {
+    cat << EOF
+${CYAN}csync${NC} - Directory Comparison and Sync Tool v${VERSION}
+
+${GREEN}USAGE:${NC}
+    csync [OPTIONS] <dir1> <dir2> [dir3...]
+
+${GREEN}OPTIONS:${NC}
+    -h, --help          Show this help message
+    -v, --version       Show version
+    -a, --analyze       Analyze directories only (no sync)
+    -c, --compare       Compare directories (show differences)
+    -s, --sync          Sync directories (newest -> all)
+    -n, --dry-run       Preview sync without making changes
+    -d, --delete <dir>  Delete directory after syncing (legacy)
+    -D <dir>            Mark directory for deletion after sync (can be used multiple times)
+    -f, --force         Skip confirmation prompts
+    -l, --logs          Show recent log files
+    -j, --journal       Show current journal
+    --log-dir <path>    Set custom log directory
+    --journal-dir <path> Set custom journal directory
+
+${GREEN}EXAMPLES:${NC}
+    # Interactive mode (recommended)
+    csync ~/projects/main ~/backup/projects
+
+    # Analyze multiple directories
+    csync -a ~/dir1 ~/dir2 ~/dir3
+
+    # Dry-run sync preview
+    csync -n ~/source ~/backup
+
+    # Sync all directories, then delete one
+    csync -s ~/dir1 ~/dir2 -D ~/dir3
+
+    # Sync dir2 to dir1, then delete dir2
+    csync -s ~/dir1 -D ~/dir2
+    
+    # Sync and delete multiple directories
+    csync -s ~/main -D ~/old1 -D ~/old2
+
+${GREEN}ENVIRONMENT:${NC}
+    CSYNC_LOG_DIR       Custom log directory (default: ~/.csync/logs)
+    CSYNC_JOURNAL_DIR   Custom journal directory (default: ~/.csync/journal)
+
+EOF
+}
+
+# Main
+main() {
+    local dirs=()
+    local delete_dirs=()
+    local mode="interactive"
+    local delete_dir=""
+    local force=false
+    
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -v|--version)
+                echo "csync version $VERSION"
+                exit 0
+                ;;
+            -a|--analyze)
+                mode="analyze"
+                shift
+                ;;
+            -c|--compare)
+                mode="compare"
+                shift
+                ;;
+            -s|--sync)
+                mode="sync"
+                shift
+                ;;
+            -n|--dry-run)
+                mode="dry-run"
+                shift
+                ;;
+            -d|--delete)
+                delete_dir="$2"
+                delete_dirs+=("$2")
+                shift 2
+                ;;
+            -D)
+                # New -D flag: directory is both synced and marked for deletion
+                delete_dirs+=("$2")
+                dirs+=("$2")
+                shift 2
+                ;;
+            -f|--force)
+                force=true
+                shift
+                ;;
+            -l|--logs)
+                echo -e "${CYAN}Recent log files:${NC}"
+                ls -lt "$LOG_DIR"/*.log 2>/dev/null | head -10 || echo "No logs found"
+                exit 0
+                ;;
+            -j|--journal)
+                if [[ -f "$JOURNAL_FILE" ]]; then
+                    if command -v jq &> /dev/null; then
+                        jq '.' "$JOURNAL_FILE"
+                    else
+                        cat "$JOURNAL_FILE"
+                    fi
+                else
+                    echo "No active journal found"
+                fi
+                exit 0
+                ;;
+            --log-dir)
+                LOG_DIR="$2"
+                mkdir -p "$LOG_DIR"
+                shift 2
+                ;;
+            --journal-dir)
+                JOURNAL_DIR="$2"
+                mkdir -p "$JOURNAL_DIR"
+                shift 2
+                ;;
+            -*)
+                echo -e "${RED}Unknown option: $1${NC}"
+                usage
+                exit 1
+                ;;
+            *)
+                dirs+=("$1")
+                shift
+                ;;
+        esac
+    done
+    
+    # Validate directories
+    if [[ ${#dirs[@]} -lt 2 ]]; then
+        # Special case: if we have 1 dir + delete dirs, that's valid
+        if [[ ${#dirs[@]} -eq 1 ]] && [[ ${#delete_dirs[@]} -ge 1 ]]; then
+            : # Valid: one target dir + dirs to delete (which are also synced)
+        elif [[ ${#dirs[@]} -eq 0 ]] && [[ ${#delete_dirs[@]} -ge 2 ]]; then
+            # All dirs came from -D flags, use them as dirs
+            dirs=("${delete_dirs[@]}")
+        else
+            echo -e "${RED}Error: At least 2 directories required${NC}"
+            usage
+            exit 1
+        fi
+    fi
+    
+    for dir in "${dirs[@]}"; do
+        if [[ ! -d "$dir" ]]; then
+            log "ERROR" "Directory does not exist: $dir"
+            exit 1
+        fi
+    done
+    
+    # Initialize journal
+    journal_init
+    log "INFO" "csync started - mode: $mode"
+    log "INFO" "Directories: ${dirs[*]}"
+    if [[ ${#delete_dirs[@]} -gt 0 ]]; then
+        log "INFO" "Directories marked for deletion: ${delete_dirs[*]}"
+    fi
+    
+    case "$mode" in
+        interactive)
+            interactive_mode "${dirs[@]}"
+            ;;
+        analyze)
+            analyze_directories "${dirs[@]}"
+            journal_finalize "completed"
+            ;;
+        compare)
+            for ((i=0; i<${#dirs[@]}-1; i++)); do
+                for ((j=i+1; j<${#dirs[@]}; j++)); do
+                    compare_directories "${dirs[$i]}" "${dirs[$j]}"
+                done
+            done
+            journal_finalize "completed"
+            ;;
+        sync|dry-run)
+            # Find the newest directory that is NOT marked for deletion
+            local sync_source=""
+            local newest_time=0
+            
+            for dir in "${dirs[@]}"; do
+                local abs_dir=$(cd "$dir" && pwd)
+                local is_delete_dir=false
+                
+                for del_dir in "${delete_dirs[@]}"; do
+                    local abs_del=$(cd "$del_dir" 2>/dev/null && pwd)
+                    if [[ "$abs_dir" == "$abs_del" ]]; then
+                        is_delete_dir=true
+                        break
+                    fi
+                done
+                
+                # Prefer non-deletion dirs as source
+                local last_mod=$(get_last_modified "$abs_dir")
+                if [[ -n "$last_mod" ]]; then
+                    if [[ "$is_delete_dir" == "false" ]]; then
+                        if [[ -z "$sync_source" ]] || [[ "$last_mod" -gt "$newest_time" ]]; then
+                            newest_time="$last_mod"
+                            sync_source="$abs_dir"
+                        fi
+                    elif [[ -z "$sync_source" ]]; then
+                        # Fall back to delete dir if no other source
+                        newest_time="$last_mod"
+                        sync_source="$abs_dir"
+                    fi
+                fi
+            done
+            
+            # If all dirs are marked for deletion, pick the newest as source
+            if [[ -z "$sync_source" ]]; then
+                sync_source=$(analyze_directories "${dirs[@]}" | tail -1)
+            fi
+            
+            echo -e "\n${CYAN}═══════════════════════════════════════════════════════════════${NC}"
+            echo -e "${CYAN}                    DIRECTORY ANALYSIS${NC}"
+            echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}\n"
+            
+            for dir in "${dirs[@]}"; do
+                local abs_dir=$(cd "$dir" && pwd)
+                local last_mod=$(get_last_modified "$abs_dir")
+                local file_count=$(get_file_count "$abs_dir")
+                local total_size=$(get_total_size "$abs_dir")
+                local formatted_time=$(format_timestamp "$last_mod")
+                
+                local del_marker=""
+                for del_dir in "${delete_dirs[@]}"; do
+                    local abs_del=$(cd "$del_dir" 2>/dev/null && pwd)
+                    if [[ "$abs_dir" == "$abs_del" ]]; then
+                        del_marker=" ${RED}[TO BE DELETED]${NC}"
+                        break
+                    fi
+                done
+                
+                echo -e "${GREEN}Directory:${NC} $abs_dir$del_marker"
+                echo -e "  ${BLUE}Last Modified:${NC} $formatted_time"
+                echo -e "  ${BLUE}File Count:${NC}    $file_count"
+                echo -e "  ${BLUE}Total Size:${NC}    $total_size"
+                echo ""
+            done
+            
+            if [[ -n "$sync_source" ]]; then
+                echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
+                echo -e "${GREEN}SYNC SOURCE:${NC} $sync_source"
+                echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}\n"
+                
+                if [[ "$mode" == "dry-run" ]]; then
+                    echo -e "${YELLOW}[DRY-RUN MODE]${NC}\n"
+                    for target in "${dirs[@]}"; do
+                        local abs_target=$(cd "$target" && pwd)
+                        if [[ "$abs_target" != "$sync_source" ]]; then
+                            sync_directories "$sync_source" "$abs_target" true false
+                        fi
+                    done
+                else
+                    if [[ "$force" == "true" ]]; then
+                        for target in "${dirs[@]}"; do
+                            local abs_target=$(cd "$target" && pwd)
+                            if [[ "$abs_target" != "$sync_source" ]]; then
+                                sync_directories "$sync_source" "$abs_target" false true
+                            fi
+                        done
+                    else
+                        echo -e "${YELLOW}This will sync from: $sync_source${NC}"
+                        if [[ ${#delete_dirs[@]} -gt 0 ]]; then
+                            echo -e "${RED}After sync, will DELETE: ${delete_dirs[*]}${NC}"
+                        fi
+                        read -p "Proceed? (yes/no): " confirm
+                        if [[ "$confirm" == "yes" ]]; then
+                            for target in "${dirs[@]}"; do
+                                local abs_target=$(cd "$target" && pwd)
+                                if [[ "$abs_target" != "$sync_source" ]]; then
+                                    sync_directories "$sync_source" "$abs_target" false true
+                                fi
+                            done
+                        else
+                            log "INFO" "Sync cancelled by user"
+                            journal_finalize "cancelled"
+                            exit 0
+                        fi
+                    fi
+                    
+                    # Handle deletions after successful sync
+                    if [[ ${#delete_dirs[@]} -gt 0 ]] && [[ "$mode" != "dry-run" ]]; then
+                        echo -e "\n${CYAN}═══════════════════════════════════════════════════════════════${NC}"
+                        echo -e "${CYAN}                    DELETION PHASE${NC}"
+                        echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}\n"
+                        
+                        for del_dir in "${delete_dirs[@]}"; do
+                            local abs_del=$(cd "$del_dir" 2>/dev/null && pwd)
+                            # Don't delete the source!
+                            if [[ "$abs_del" != "$sync_source" ]]; then
+                                delete_directory "$del_dir" "$force"
+                            else
+                                log "WARN" "Skipping deletion of sync source: $del_dir"
+                            fi
+                        done
+                    fi
+                fi
+            fi
+            journal_finalize "completed"
+            ;;
+    esac
+    
+    log "INFO" "csync finished"
+    echo -e "\n${GREEN}Log saved to: $LOG_FILE${NC}"
+}
+
+main "$@"
